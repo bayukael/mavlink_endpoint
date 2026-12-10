@@ -1,7 +1,9 @@
 #include "mavlink_endpoint/MavlinkEndpoint.h"
 
+#include <algorithm>
 #include <atomic>
 #include <byte_transport/Transport.h>
+#include <chrono>
 #include <condition_variable>
 #include <mavlink_endpoint/MavlinkEndpointPacket.h>
 #include <mavlink_endpoint/MavlinkEndpointState.h>
@@ -67,6 +69,10 @@ namespace pendarlab::lib::comm
     std::shared_ptr<ByteTransport> byte_transport;
     mavlink_message_t msg_buffer;
     mavlink_status_t stat_buffer;
+    // How long the listening thread waits when a transport read yields no data
+    // (bytes_read <= 0). Stored as the microsecond rep so it can be read and
+    // written from different threads without a lock. 0 means no delay.
+    std::atomic<std::chrono::microseconds::rep> no_data_read_delay{ std::chrono::microseconds(1000).count() };
     std::mutex state_mtx;
     MavlinkEndpointState state;
     std::thread listening_thread;
@@ -128,6 +134,11 @@ namespace pendarlab::lib::comm
         // implicitly converted to size_t, driving the loop out of bounds. Only
         // process bytes when at least one was actually read.
         if (bytes_read <= 0) {
+          // Nothing to process: either the transport has no data available (0)
+          // or the read failed (< 0). Back off instead of busy-spinning so an
+          // idle link does not burn a CPU core. A negative delay is clamped to
+          // zero by the setter, so this is never a negative (wrapped) sleep.
+          std::this_thread::sleep_for(std::chrono::microseconds{ no_data_read_delay.load() });
           continue;
         }
 
@@ -299,6 +310,19 @@ namespace pendarlab::lib::comm
   {
     std::lock_guard lock(d->state_mtx);
     return d->state;
+  }
+
+  void MavlinkEndpoint::setNoDataReadDelay(std::chrono::microseconds delay)
+  {
+    // A negative delay is meaningless and would wrap into a huge sleep if
+    // applied as-is. Clamp to zero, which means "no delay" (explicit busy-spin).
+    auto clamped = std::max(delay, std::chrono::microseconds::zero());
+    d->no_data_read_delay.store(clamped.count());
+  }
+
+  std::chrono::microseconds MavlinkEndpoint::getNoDataReadDelay() const
+  {
+    return std::chrono::microseconds{ d->no_data_read_delay.load() };
   }
 
   bool MavlinkEndpoint::removeListener(const int& token_id)

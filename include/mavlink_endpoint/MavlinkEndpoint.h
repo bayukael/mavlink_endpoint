@@ -4,6 +4,7 @@
 #include "mavlink_endpoint/MavlinkEndpointToken.h"
 
 #include <byte_transport/RegistryUserAccess.h>
+#include <chrono>
 #include <functional>
 #include <mavlink/common/mavlink.h>
 #include <memory>
@@ -106,6 +107,42 @@ namespace pendarlab::lib::comm
     size_t getNumOfListener();
     /// Current state of the endpoint.
     MavlinkEndpointState getState();
+    /**
+     * @brief Set how long the listening thread waits after a read returns no data.
+     *
+     * When the underlying transport's read() returns 0 (no data available) or a
+     * negative value (read failure), the listening thread sleeps for this delay
+     * before attempting the next read, instead of busy-spinning. The delay is
+     * applied only on that no-data/failed-read path; a successful read
+     * (bytes_read > 0) is processed immediately without any extra wait.
+     *
+     * The value is in microseconds. The default is 1000 microseconds
+     * (1 millisecond).
+     *
+     * @note 0 microseconds is valid and means "no delay" (explicit busy-spin).
+     * @note A negative delay is invalid input and is clamped to 0 microseconds.
+     * @note The parameter is a std::chrono::microseconds, so coarser durations
+     *       (std::chrono::milliseconds, std::chrono::seconds) convert implicitly
+     *       and losslessly. A finer duration (e.g. std::chrono::nanoseconds)
+     *       does not convert implicitly because that would narrow; pass
+     *       std::chrono::ceil<std::chrono::microseconds>(...), or another
+     *       explicit conversion, to opt in.
+     * @note A large delay also delays teardown: the listening thread only
+     *       notices that it should stop after the current sleep finishes, so
+     *       destroying or disconnecting the endpoint may block for up to the
+     *       configured delay. The 1 ms default keeps that overhead negligible.
+     *
+     * @param delay The delay to apply, in microseconds.
+     */
+    void setNoDataReadDelay(std::chrono::microseconds delay);
+    /**
+     * @brief Get how long the listening thread waits after a read returns no data.
+     *
+     * See setNoDataReadDelay() for the semantics.
+     *
+     * @return The current no-data read delay, in microseconds.
+     */
+    std::chrono::microseconds getNoDataReadDelay() const;
 
   private:
     MavlinkEndpoint(const byte_transport::RegistryUserAccess&); // Hide this to ensure the instantiation of MavlinkEndpoint is done through MavlinkEndpoint::create()
