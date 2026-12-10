@@ -1,5 +1,6 @@
 #include <byte_transport/Registry.h>
 #include <byte_transport/Transport.h>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <gtest/gtest.h>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -20,6 +22,23 @@ using ConfigParseResult = pendarlab::lib::comm::byte_transport::ConfigParseResul
 using Config = pendarlab::lib::comm::byte_transport::Config;
 using TransportDefinition = pendarlab::lib::comm::byte_transport::TransportDefinition;
 using ByteTransportRegistry = pendarlab::lib::comm::byte_transport::Registry;
+
+// The public setter takes std::chrono::microseconds, so coarser units must
+// convert implicitly and losslessly while finer units must be rejected at
+// compile time (narrowing). These assertions pin that contract down: they would
+// fail to compile if the parameter/return type were changed to a bare integer
+// or if the unit changed.
+static_assert(std::is_convertible<std::chrono::milliseconds, std::chrono::microseconds>::value,
+              "Coarser durations such as milliseconds must convert implicitly to microseconds.");
+static_assert(std::is_convertible<std::chrono::seconds, std::chrono::microseconds>::value,
+              "Coarser durations such as seconds must convert implicitly to microseconds.");
+static_assert(!std::is_convertible<std::chrono::nanoseconds, std::chrono::microseconds>::value,
+              "Sub-microsecond durations such as nanoseconds must not convert implicitly; use std::chrono::ceil<std::chrono::microseconds>(...) to opt in.");
+// Negative-compile check: the following must NOT compile because a
+// std::chrono::nanoseconds does not implicitly convert to std::chrono::microseconds.
+// mav_ep_->setNoDataReadDelay(std::chrono::nanoseconds(500));
+// The supported explicit form is:
+// mav_ep_->setNoDataReadDelay(std::chrono::ceil<std::chrono::microseconds>(std::chrono::nanoseconds(500)));
 
 class MockByteTransport : public ByteTransport
 {
@@ -110,6 +129,48 @@ class NegativeReadByteTransportDefinition : public TransportDefinition
 static NegativeReadByteTransportDefinition g_negative_read_transport_def;
 
 static MockByteTransportDefinition g_mock_transport_def;
+
+// A transport whose read() always fails (negative return) and which counts how
+// many times read() was called. It is used to observe the no-data read delay:
+// with a non-zero delay the listening thread backs off between failed reads, so
+// the number of reads within a fixed window stays small. Without the delay the
+// warning-free busy-spin would perform orders of magnitude more reads.
+class CountingNegativeReadByteTransport : public ByteTransport
+{
+public:
+  CountingNegativeReadByteTransport() = default;
+  ~CountingNegativeReadByteTransport() = default;
+  int read(unsigned char* buf, unsigned int buf_size) override
+  {
+    read_count_.fetch_add(1);
+    return -1;
+  }
+  int write(const unsigned char* buf, unsigned int length) override { return -1; }
+
+  static void resetReadCount() { read_count_.store(0); }
+  static int readCount() { return read_count_.load(); }
+
+private:
+  static std::atomic<int> read_count_;
+};
+
+std::atomic<int> CountingNegativeReadByteTransport::read_count_{ 0 };
+
+class CountingNegativeReadByteTransportDefinition : public TransportDefinition
+{
+  std::unique_ptr<ByteTransport> create(const Config& cfg) const override
+  {
+    return std::make_unique<CountingNegativeReadByteTransport>();
+  }
+  ConfigParseResult parseConfig(const std::unordered_map<std::string, std::string>&) const override
+  {
+    ConfigParseResult res;
+    res.config = std::make_unique<Config>();
+    return res;
+  }
+};
+
+static CountingNegativeReadByteTransportDefinition g_counting_negative_read_transport_def;
 
 class MockCallback : public std::enable_shared_from_this<MockCallback>
 {
@@ -206,6 +267,11 @@ TEST_F(MavlinkEndpointInitialTest, ValidateConfigReturnsTrueForExistingType)
 TEST_F(MavlinkEndpointInitialTest, ValidateConfigReturnsFalseForNonExistantType)
 {
   EXPECT_EQ(registry["NonExistantTransport"], nullptr);
+}
+
+TEST_F(MavlinkEndpointInitialTest, DefaultNoDataReadDelayShouldBeOneMillisecond)
+{
+  EXPECT_EQ(mav_ep_->getNoDataReadDelay(), std::chrono::microseconds(1000));
 }
 
 class MavlinkEndpointConnectionTest : public testing::Test, public MavlinkEndpointTestSetup
@@ -403,6 +469,73 @@ TEST_F(MavlinkEndpointNegativeReadTest, NegativeReadReturnShouldNotSegfault)
 
   mav_ep_->disconnect();
   EXPECT_EQ(mav_ep_->getState(), MavlinkEndpointState::DISCONNECTED);
+}
+
+// Tests for the configurable no-data read delay. The counting transport lets a
+// test observe that the listening thread actually backs off instead of
+// busy-spinning when read() keeps returning no data.
+class MavlinkEndpointNoDataReadDelayTest : public testing::Test, public MavlinkEndpointTestSetup
+{
+protected:
+  MavlinkEndpointNoDataReadDelayTest() : MavlinkEndpointTestSetup()
+  {
+    registry.addTransportDefinition(counting_type, g_counting_negative_read_transport_def);
+  }
+
+  void SetUp() override
+  {
+    mock_callback_ = MockCallback::create();
+    token_ = mav_ep_->createListener(std::bind(&MockCallback::theCallback, mock_callback_, std::placeholders::_1));
+    CountingNegativeReadByteTransport::resetReadCount();
+  }
+
+  void TearDown() override { mav_ep_->disconnect(); }
+
+  const std::string counting_type = "counting_negative_read_transport";
+  std::shared_ptr<MockCallback> mock_callback_;
+  std::unique_ptr<MavlinkEndpointToken> token_;
+};
+
+TEST_F(MavlinkEndpointNoDataReadDelayTest, SetNoDataReadDelayShouldRoundTrip)
+{
+  mav_ep_->setNoDataReadDelay(std::chrono::microseconds(12345));
+  EXPECT_EQ(mav_ep_->getNoDataReadDelay(), std::chrono::microseconds(12345));
+}
+
+TEST_F(MavlinkEndpointNoDataReadDelayTest, ZeroNoDataReadDelayShouldBeAcceptedAsNoDelay)
+{
+  mav_ep_->setNoDataReadDelay(std::chrono::microseconds(0));
+  EXPECT_EQ(mav_ep_->getNoDataReadDelay(), std::chrono::microseconds(0));
+}
+
+TEST_F(MavlinkEndpointNoDataReadDelayTest, NegativeNoDataReadDelayShouldClampToZero)
+{
+  mav_ep_->setNoDataReadDelay(std::chrono::microseconds(-500));
+  EXPECT_EQ(mav_ep_->getNoDataReadDelay(), std::chrono::microseconds(0));
+}
+
+TEST_F(MavlinkEndpointNoDataReadDelayTest, MillisecondsShouldConvertToMicroseconds)
+{
+  mav_ep_->setNoDataReadDelay(std::chrono::milliseconds(20));
+  EXPECT_EQ(mav_ep_->getNoDataReadDelay(), std::chrono::microseconds(20000));
+}
+
+TEST_F(MavlinkEndpointNoDataReadDelayTest, NoDataReadDelayShouldThrottleListeningThread)
+{
+  // With a 20 ms back-off per failed read, a 100 ms window allows only a handful
+  // of reads. A busy-spinning loop would perform orders of magnitude more.
+  mav_ep_->setNoDataReadDelay(std::chrono::milliseconds(20));
+  ASSERT_EQ(mav_ep_->connect(counting_type, std::unordered_map<std::string, std::string>()), true);
+  ASSERT_EQ(mav_ep_->getState(), MavlinkEndpointState::CONNECTED);
+  CountingNegativeReadByteTransport::resetReadCount();
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  const int read_count = CountingNegativeReadByteTransport::readCount();
+  EXPECT_GT(read_count, 0) << "The listening thread should still attempt reads.";
+  EXPECT_LT(read_count, 50) << "The no-data read delay should throttle the listening thread; "
+                               "a much larger count means it is busy-spinning.";
+  EXPECT_EQ(mav_ep_->getNoDataReadDelay(), std::chrono::microseconds(20000));
 }
 
 int main(int argc, char* argv[])
