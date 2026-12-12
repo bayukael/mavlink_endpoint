@@ -79,7 +79,7 @@ For a concrete example of how to implement and register a `Transport`/`Transport
 Namespace: `pendarlab::lib::comm`
 
 - `MavlinkEndpoint::create(registry)` — factory returning a `shared_ptr<MavlinkEndpoint>`.
-- `createListener(cb)` — register a listener callback; returns a `MavlinkEndpointToken` (RAII — destroying or calling `release()` on the token unregisters the callback).
+- `createListener(cb)` — register a listener callback; returns a `MavlinkEndpointToken` (RAII — destroying or calling `release()` on the token unregisters the callback and, before returning, waits until no call to it is running so the callback's captured state can be destroyed safely).
 - `writeMessage(msg)` — encode and transmit a `mavlink_message_t`; returns bytes written, or `-1` if not connected.
 - `connect(type, cfg)` / `disconnect()` — manage the transport lifecycle.
 - `getState()`, `getListenersID()`, `getNumOfListener()` — introspection helpers.
