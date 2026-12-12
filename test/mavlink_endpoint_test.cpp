@@ -2,7 +2,9 @@
 #include <byte_transport/Transport.h>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
+#include <future>
 #include <gtest/gtest.h>
 #include <mavlink.h>
 #include <mavlink_endpoint/MavlinkEndpoint.h>
@@ -536,6 +538,183 @@ TEST_F(MavlinkEndpointNoDataReadDelayTest, NoDataReadDelayShouldThrottleListenin
   EXPECT_LT(read_count, 50) << "The no-data read delay should throttle the listening thread; "
                                "a much larger count means it is busy-spinning.";
   EXPECT_EQ(mav_ep_->getNoDataReadDelay(), std::chrono::microseconds(20000));
+}
+
+// Regression tests for listener removal. A listener callback runs on the
+// endpoint's listening thread, while removeListener() (and therefore
+// MavlinkEndpointToken destruction/release()) runs on the caller's thread. If
+// removal only erases the registry entry, a callback that was already copied or
+// is in flight keeps running after the token is gone, and everything the
+// callback captured (for example an agent's report) may already be destroyed:
+// the use-after-free that crashes mavlink_hub on shutdown while presence
+// monitor agents are receiving traffic. These tests pin down the post-removal
+// invariant that removeListener() only returns once no callback for that
+// listener is running or can start.
+class MavlinkEndpointListenerRemovalTest : public testing::Test, public MavlinkEndpointTestSetup
+{
+};
+
+// Polls @p flag until it becomes true or @p timeout elapses. Used as a bounded
+// wait for the cross-thread events in these tests without pulling a mutex or a
+// condition variable into the test itself.
+static bool waitForFlag(const std::atomic<bool>& flag, std::chrono::milliseconds timeout)
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (flag.load(std::memory_order_acquire)) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return flag.load(std::memory_order_acquire);
+}
+
+TEST_F(MavlinkEndpointListenerRemovalTest, RemovingListenerShouldWaitForInFlightCallback)
+{
+  std::atomic<bool> callback_started{ false };
+  std::atomic<bool> callback_finished{ false };
+  std::promise<void> allow_callback_to_finish;
+  std::shared_future<void> allow = allow_callback_to_finish.get_future().share();
+
+  auto token = mav_ep_->createListener([&](const MavlinkEndpointPacket&) {
+    callback_started.store(true, std::memory_order_release);
+    // Block until the test decides the callback may return. While the callback
+    // is blocked here it is unambiguously in flight.
+    allow.wait();
+    callback_finished.store(true, std::memory_order_release);
+  });
+  ASSERT_TRUE(mav_ep_->connect(type, std::unordered_map<std::string, std::string>()));
+  ASSERT_TRUE(waitForFlag(callback_started, std::chrono::seconds(5)))
+      << "The listening thread never invoked the listener callback.";
+
+  std::atomic<bool> remove_returned{ false };
+  std::atomic<bool> callback_was_finished_when_remove_returned{ false };
+  std::thread remover([&] {
+    token->release();
+    callback_was_finished_when_remove_returned.store(callback_finished.load(std::memory_order_acquire),
+                                                     std::memory_order_release);
+    remove_returned.store(true, std::memory_order_release);
+  });
+
+  // Give the remover a generous window to (incorrectly) return while the
+  // callback is still blocked. On a correct implementation the remover is still
+  // waiting here, so this wait simply times out.
+  const bool removal_returned_while_callback_running = waitForFlag(remove_returned, std::chrono::seconds(1));
+  allow_callback_to_finish.set_value();
+  remover.join();
+
+  EXPECT_FALSE(removal_returned_while_callback_running)
+      << "removeListener()/release() returned while the listener callback was still running.";
+  EXPECT_TRUE(callback_finished.load());
+  EXPECT_TRUE(remove_returned.load());
+  EXPECT_TRUE(callback_was_finished_when_remove_returned.load())
+      << "The callback had not finished when removeListener()/release() returned.";
+  EXPECT_EQ(mav_ep_->getNumOfListener(), 0u);
+}
+
+TEST_F(MavlinkEndpointListenerRemovalTest, RemovingOwnListenerFromItsCallbackShouldNotDeadlock)
+{
+  std::atomic<bool> callback_returned{ false };
+  std::atomic<int> invocation_count{ 0 };
+  std::unique_ptr<MavlinkEndpointToken> token;
+
+  token = mav_ep_->createListener([&](const MavlinkEndpointPacket&) {
+    if (invocation_count.fetch_add(1) == 0) {
+      // Self-removal: the callback releases the very listener it is running on.
+      // Waiting for the callback to become quiescent here would wait for this
+      // thread, so removal must return without waiting.
+      token->release();
+    }
+    callback_returned.store(true, std::memory_order_release);
+  });
+  ASSERT_TRUE(mav_ep_->connect(type, std::unordered_map<std::string, std::string>()));
+
+  if (!waitForFlag(callback_returned, std::chrono::seconds(5))) {
+    // If self-removal deadlocked, the callback never returns and endpoint
+    // teardown (which joins the listening thread) would hang forever. Fail fast
+    // instead of wedging the test run.
+    ADD_FAILURE() << "The listener callback did not return: self-removal deadlocked.";
+    std::_Exit(EXIT_FAILURE);
+  }
+  EXPECT_EQ(mav_ep_->getNumOfListener(), 0u);
+}
+
+TEST_F(MavlinkEndpointListenerRemovalTest, NoCallbackShouldRunAfterRemovalReturns)
+{
+  std::atomic<bool> invoked{ false };
+  std::atomic<int> invocation_count{ 0 };
+
+  auto token = mav_ep_->createListener([&](const MavlinkEndpointPacket&) {
+    invocation_count.fetch_add(1);
+    invoked.store(true, std::memory_order_release);
+  });
+  ASSERT_TRUE(mav_ep_->connect(type, std::unordered_map<std::string, std::string>()));
+  ASSERT_TRUE(waitForFlag(invoked, std::chrono::seconds(5)))
+      << "The listening thread never invoked the listener callback.";
+
+  token->release();
+  const int count_at_removal = invocation_count.load();
+
+  // Traffic keeps flowing on the mock transport, but the listener is gone: no
+  // further callback may be invoked after removal returned.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(invocation_count.load(), count_at_removal);
+  EXPECT_EQ(mav_ep_->getNumOfListener(), 0u);
+}
+
+TEST_F(MavlinkEndpointListenerRemovalTest, RepeatedReleaseShouldBeIdempotent)
+{
+  auto token = mav_ep_->createListener([](const MavlinkEndpointPacket&) {});
+  ASSERT_EQ(mav_ep_->getNumOfListener(), 1u);
+
+  token->release();
+  EXPECT_EQ(mav_ep_->getNumOfListener(), 0u);
+  // A second release (and the final token destruction) must not misbehave.
+  token->release();
+  EXPECT_EQ(mav_ep_->getNumOfListener(), 0u);
+}
+
+TEST_F(MavlinkEndpointListenerRemovalTest, ConcurrentRemovalOfDistinctListenersShouldNotDeadlock)
+{
+  constexpr size_t num_of_listeners = 8;
+  std::atomic<int> invocation_count{ 0 };
+  std::vector<std::unique_ptr<MavlinkEndpointToken>> tokens;
+  for (size_t i = 0; i < num_of_listeners; i++) {
+    tokens.push_back(mav_ep_->createListener([&](const MavlinkEndpointPacket&) { invocation_count.fetch_add(1); }));
+  }
+  ASSERT_EQ(mav_ep_->getNumOfListener(), num_of_listeners);
+  ASSERT_TRUE(mav_ep_->connect(type, std::unordered_map<std::string, std::string>()));
+
+  std::vector<std::thread> removers;
+  removers.reserve(tokens.size());
+  for (auto& token : tokens) {
+    removers.emplace_back([&token] { token->release(); });
+  }
+  for (auto& remover : removers) {
+    remover.join();
+  }
+
+  EXPECT_EQ(mav_ep_->getNumOfListener(), 0u);
+  EXPECT_GE(invocation_count.load(), 0);
+}
+
+TEST_F(MavlinkEndpointListenerRemovalTest, DestroyingEndpointWithActiveListenerShouldNotDeadlock)
+{
+  std::atomic<int> invocation_count{ 0 };
+  auto token = mav_ep_->createListener([&](const MavlinkEndpointPacket&) { invocation_count.fetch_add(1); });
+  ASSERT_TRUE(mav_ep_->connect(type, std::unordered_map<std::string, std::string>()));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (invocation_count.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_GT(invocation_count.load(), 0) << "The listening thread never invoked the listener callback.";
+
+  // Destroying the endpoint stops and joins the listening thread; it must not
+  // deadlock even with an active listener. The token may outlive the endpoint:
+  // releasing it later is a safe no-op.
+  mav_ep_.reset();
+  token->release();
+  EXPECT_GT(invocation_count.load(), 0);
 }
 
 int main(int argc, char* argv[])

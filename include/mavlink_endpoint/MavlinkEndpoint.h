@@ -61,10 +61,19 @@ namespace pendarlab::lib::comm
      * The callback is invoked on the internal listening thread for every MAVLink
      * message successfully parsed from the connected transport. It remains
      * registered until the returned token is destroyed or its release() is called.
-     * The endpoint holds a shared reference to the listener via the returned token.
+     *
+     * Removal is quiescent: once the token is destroyed or release() returns, no
+     * call to this callback is running or can start. destroy/release may therefore
+     * block until an in-flight callback returns. This lets the caller destroy
+     * state the callback references immediately after removal.
+     *
+     * A callback may release its own token (self-removal) from inside the
+     * callback. That is supported without deadlock: removal returns immediately
+     * instead of waiting for the call that is executing it, so the current call
+     * finishes after release() has returned.
      *
      * @param listener_cb Callback invoked with each parsed packet. It must remain
-     *                    valid for as long as the returned token is alive.
+     *                    valid until removal has completed (see above).
      * @return A token identifying the registration; destroying it (or calling its
      *         release()) unregisters the callback.
      */

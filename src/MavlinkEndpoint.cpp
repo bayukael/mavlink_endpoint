@@ -29,6 +29,72 @@ namespace pendarlab::lib::comm
     void unlock();
   };
 
+  /// Per-listener state shared between the listening thread and removeListener().
+  ///
+  /// The listening thread takes a snapshot of the registry (shared_ptr copies of
+  /// these records) under registry_mtx and only invokes the callback while the
+  /// record is not removed, counting the call as active for its duration.
+  /// removeListener() erases the record from the registry, marks it removed and
+  /// waits until no call is active, so that after it returns no callback for the
+  /// listener is running or can start. The shared_ptr snapshot is what keeps the
+  /// record itself alive until the listening thread drops it.
+  struct ListenerRecord {
+    std::function<void(const MavlinkEndpointPacket&)> callback;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool removed = false;
+    int active = 0;
+  };
+
+  /// Record whose callback is currently running on this thread, if any. Used to
+  /// avoid waiting for itself when a callback removes its own listener.
+  thread_local const ListenerRecord* tls_current_listener = nullptr;
+
+  /// Runs a listener callback under the "active call" accounting of @p record.
+  ///
+  /// Does nothing if the listener has already been removed. If it runs, the call
+  /// is counted as active until the callback returns, even if it throws: the
+  /// guard's destructor restores the thread-local marker and decrements active.
+  class ListenerCallGuard
+  {
+  public:
+    explicit ListenerCallGuard(const std::shared_ptr<ListenerRecord>& record) :
+        record_(record),
+        previous_(tls_current_listener)
+    {
+      std::lock_guard lock(record_->mtx);
+      if (record_->removed) {
+        return;
+      }
+      ++record_->active;
+      tls_current_listener = record_.get();
+      started_ = true;
+    }
+
+    ~ListenerCallGuard()
+    {
+      if (!started_) {
+        return;
+      }
+      tls_current_listener = previous_;
+      std::lock_guard lock(record_->mtx);
+      --record_->active;
+      if (record_->active == 0) {
+        record_->cv.notify_all();
+      }
+    }
+
+    ListenerCallGuard(const ListenerCallGuard&) = delete;
+    ListenerCallGuard& operator=(const ListenerCallGuard&) = delete;
+
+    bool started() const { return started_; }
+
+  private:
+    std::shared_ptr<ListenerRecord> record_;
+    const ListenerRecord* previous_;
+    bool started_ = false;
+  };
+
   TripleLock::TripleLock(std::mutex& m1, std::mutex& m2, std::mutex& m3) :
       lk1_(m1, std::defer_lock), lk2_(m2, std::defer_lock), lk3_(m3, std::defer_lock)
   {
@@ -64,7 +130,7 @@ namespace pendarlab::lib::comm
     bool keep_running;
     std::condition_variable_any listening_thread_cv;
     std::mutex registry_mtx;
-    std::unordered_map<int, std::function<void(const MavlinkEndpointPacket&)>> listener_cb_registry;
+    std::unordered_map<int, std::shared_ptr<ListenerRecord>> listener_cb_registry;
     std::mutex connection_mtx;
     std::shared_ptr<ByteTransport> byte_transport;
     mavlink_message_t msg_buffer;
@@ -113,7 +179,7 @@ namespace pendarlab::lib::comm
 
       while (true) {
         std::shared_ptr<ByteTransport> transport;
-        std::unordered_map<int, std::function<void(const MavlinkEndpointPacket&)>> cb_registry;
+        std::unordered_map<int, std::shared_ptr<ListenerRecord>> cb_registry;
         {
           std::lock_guard lock(connection_mtx);
           transport = byte_transport;
@@ -145,8 +211,11 @@ namespace pendarlab::lib::comm
         for (size_t i = 0; i < static_cast<size_t>(bytes_read); i++) {
           auto process_result = processMavlinkMsgByte(buf[i]);
           if (process_result.has_value()) {
-            for (auto [id, cb] : cb_registry) { // Call all callbacks
-              cb(process_result.value());
+            for (auto& [id, record] : cb_registry) { // Call all callbacks
+              ListenerCallGuard call(record);
+              if (call.started()) {
+                record->callback(process_result.value());
+              }
             }
           }
         }
@@ -209,9 +278,11 @@ namespace pendarlab::lib::comm
   std::unique_ptr<MavlinkEndpointToken> MavlinkEndpoint::createListener(std::function<void(const MavlinkEndpointPacket&)> listener_cb)
   {
     auto token = MavlinkEndpointToken::create(shared_from_this());
+    auto record = std::make_shared<ListenerRecord>();
+    record->callback = std::move(listener_cb);
     {
       std::lock_guard lock(d->registry_mtx);
-      d->listener_cb_registry[token->getID()] = listener_cb;
+      d->listener_cb_registry[token->getID()] = std::move(record);
     }
     d->listening_thread_cv.notify_one();
     return token;
@@ -290,7 +361,8 @@ namespace pendarlab::lib::comm
   std::vector<unsigned int> MavlinkEndpoint::getListenersID()
   {
     std::vector<unsigned int> listenerID_list;
-    for (auto [id, cb] : d->listener_cb_registry) {
+    std::lock_guard lock(d->registry_mtx);
+    for (auto& [id, record] : d->listener_cb_registry) {
       listenerID_list.push_back(id);
     }
     return listenerID_list;
@@ -327,12 +399,35 @@ namespace pendarlab::lib::comm
 
   bool MavlinkEndpoint::removeListener(const int& token_id)
   {
-    int result;
+    std::shared_ptr<ListenerRecord> record;
     {
       std::lock_guard lock(d->registry_mtx);
-      result = d->listener_cb_registry.erase(token_id);
+      auto it = d->listener_cb_registry.find(token_id);
+      if (it == d->listener_cb_registry.end()) {
+        return false;
+      }
+      record = std::move(it->second);
+      d->listener_cb_registry.erase(it);
     }
-    return result > 0 ? true : false;
+
+    // The listener is out of the registry, so no new call can start from a
+    // future registry snapshot. A snapshot taken before the erase may still
+    // hold the record, but the removed flag below (checked under the record
+    // mutex) prevents it from starting the callback. Wait for calls that are
+    // already running so the caller may safely destroy everything the callback
+    // captured as soon as this returns.
+    std::unique_lock lock(record->mtx);
+    record->removed = true;
+    if (tls_current_listener == record.get()) {
+      // A callback removed its own listener. It cannot wait for itself, and no
+      // other call can be active concurrently (callbacks run on the single
+      // listening thread), so returning now is safe. The current call is still
+      // running; once it returns, the record reports active == 0 and is freed
+      // with the snapshot that holds it.
+      return true;
+    }
+    record->cv.wait(lock, [&record] { return record->active == 0; });
+    return true;
   }
 
 } // namespace pendarlab::lib::comm

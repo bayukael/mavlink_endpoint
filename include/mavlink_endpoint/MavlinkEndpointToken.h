@@ -29,9 +29,12 @@ namespace pendarlab::lib::comm
     /**
      * @brief Unregister the associated listener callback immediately.
      *
-     * After this call the token no longer refers to any registration. The callback
-     * is unregistered even if the owning endpoint is still alive; calling release()
-     * again is safe.
+     * After this call returns the token no longer refers to any registration and
+     * no call to the callback is running or can start; the callback is
+     * unregistered even if the owning endpoint is still alive. The call may block
+     * until an in-flight callback returns. Calling release() again is safe (it is
+     * a no-op). If release() is called from inside the listener's own callback,
+     * it returns without waiting for that call, which finishes afterwards.
      */
     void release();
     /// Unique identifier of this token within its endpoint's listener registry.
