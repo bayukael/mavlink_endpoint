@@ -83,3 +83,7 @@ Namespace: `pendarlab::lib::comm`
 - `writeMessage(msg)` — encode and transmit a `mavlink_message_t`; returns bytes written, or `-1` if not connected.
 - `connect(type, cfg)` / `disconnect()` — manage the transport lifecycle.
 - `getState()`, `getListenersID()`, `getNumOfListener()` — introspection helpers.
+
+## License
+
+This repository's own code is released under the BSD 3-Clause License (SPDX: `BSD-3-Clause`); the full terms are in [`LICENSE`](./LICENSE). The MAVLink C library vendored under `external/mavlink/` keeps its own upstream license and is not covered by this file.
