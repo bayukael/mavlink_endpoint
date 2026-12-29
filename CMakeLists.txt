@@ -117,3 +117,14 @@ target_link_libraries(mavlink_endpoint_test
 target_compile_options(mavlink_endpoint_test
   PRIVATE -Wno-address-of-packed-member
 )
+
+##############################################################################
+##############################     License     ###############################
+##############################################################################
+
+# Clause 2 of BSD-3-Clause requires a binary redistribution to reproduce the
+# notice, so the license has to travel with whatever `cmake --install` produces.
+include(GNUInstallDirs)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}
+)
